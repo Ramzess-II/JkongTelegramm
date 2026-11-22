@@ -129,18 +129,13 @@ const char *control_relay_test(int seconds)
 {
     if (seconds < 0) seconds = 0;
     if (seconds > RELAY_TEST_MAX_S) seconds = RELAY_TEST_MAX_S;
-    const char *err = NULL;
+    // Ручное управление с веб-страницы — без ограничений: заряд и разряд независимы,
+    // включать заряд можно и без сети, и без BMS, и выше порога (ячейки защищает BMS).
     xSemaphoreTake(s_mux, portMAX_DELAY);
-    if (seconds > 0 && s_pub.grid == GRID_OFF) {
-        err = "Сети нет (работаем от инвертора) — включать заряд нельзя";
-    } else if (seconds > 0 && s_pub.bms_ok && s_pub.bms.voltage_mv >= set_pack_mv(CFG->cell_off_mv)) {
-        err = "Батарея заряжена до порога «выключить» — включать заряд нельзя";
-    } else {
-        s_test_req_until_s = seconds ? control_now_s() + seconds : 0;
-        s_test_req = true;
-    }
+    s_test_req_until_s = seconds ? control_now_s() + seconds : 0;
+    s_test_req = true;
     xSemaphoreGive(s_mux);
-    return err;
+    return NULL;
 }
 
 static void relay_set(bool on)
@@ -277,7 +272,9 @@ static void control_task(void *arg)
         st.bms_ok = st.bms_ever && (now - st.bms_last_ok_s) <= BMS_TIMEOUT_S;
 
         if (was_ok && !st.bms_ok && !bms_lost_sent) {
-            tg_send("⚠️ BMS не отвечает! Заряд выключен до восстановления связи.");
+            tg_send(st.relay_hold
+                        ? "⚠️ BMS не отвечает! Реле заряда остаётся включённым: стоит галочка «Реле всегда включено»."
+                        : "⚠️ BMS не отвечает! Заряд выключен до восстановления связи.");
             bms_lost_sent = true;
         } else if (st.bms_ok && bms_lost_sent) {
             tg_send("✅ Связь с BMS восстановлена");
@@ -386,7 +383,13 @@ static void control_task(void *arg)
         const char *off_why = NULL;
         const uint32_t vmv = st.bms.voltage_mv;
 
-        if (!st.bms_ok) {
+        if (st.relay_hold) {
+            // «Всегда включено» с веб-страницы — ручное управление, без ограничений: заряд и разряд —
+            // независимые модули, так что заряжать можно и без сети, и без BMS, и выше порога.
+            // Пороги, ночь, резерв и команды бота не действуют; ячейки от перезаряда защищает BMS.
+            want = true;
+            reason = CHG_HOLD;
+        } else if (!st.bms_ok) {
             urgent = true;                                   // отказоустойчивость: нет данных — не заряжаем
         } else if (st.grid != GRID_ON) {
             urgent = true;                                   // от инвертора заряжать нельзя
@@ -394,12 +397,7 @@ static void control_task(void *arg)
             if (vmv >= CHG_OFF_mV)          st.full_latched = true;
             else if (vmv <= CHG_ON_mV)  st.full_latched = false;
 
-            if (st.relay_hold) {
-                // «Всегда включено» с веб-страницы: пороги, ночь, резерв и команды бота не действуют.
-                // Ячейки от перезаряда защищает BMS.
-                want = true;
-                reason = CHG_HOLD;
-            } else if (st.mode == MODE_MANUAL_OFF) {
+            if (st.mode == MODE_MANUAL_OFF) {
                 urgent = true;
                 off_why = "ручное выключение";
             } else if (vmv >= CHG_OFF_mV) {
@@ -431,11 +429,15 @@ static void control_task(void *arg)
                     case CHG_NIGHT:  off_why = "закончился ночной тариф"; break;
                     case CHG_MANUAL: off_why = "ручной режим закончился"; break;
                     case CHG_FORCE:  off_why = "напряжение поднялось выше аварийного"; break;
-                    case CHG_HOLD:   off_why = "снята галочка «всегда включено» на веб-странице"; break;
                     default:         off_why = "резерв набран"; break;
                     }
                 }
             }
+        }
+        // Галочку только что сняли — сообщаем именно это, какой бы ни была причина выключения
+        if (!want && st.reason == CHG_HOLD) {
+            off_why = "снята галочка «Реле всегда включено» на веб-странице";
+            urgent = true;
         }
 
         if (want != st.relay_on) {
@@ -456,11 +458,8 @@ static void control_task(void *arg)
         if (!st.relay_on) st.reason = CHG_NONE;
 
         // ---------- Пин реле: решение логики или тест с веб-страницы ----------
-        bool test = test_until_s && now < test_until_s;
-        if (test && (st.grid == GRID_OFF || (st.bms_ok && vmv >= CHG_OFF_mV))) {
-            ESP_LOGW(TAG, "тест реле прерван: %s", st.grid == GRID_OFF ? "пропала сеть" : "батарея заряжена");
-            test = false;
-        }
+        // Тест — ручное управление, без ограничений по сети, BMS и напряжению (заряд и разряд независимы)
+        const bool test = test_until_s && now < test_until_s;
         if (!test && test_until_s) {
             test_until_s = 0;
             ESP_LOGW(TAG, "тест реле закончен, реле по логике: %s", st.relay_on ? "ВКЛ" : "ВЫКЛ");
