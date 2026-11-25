@@ -160,8 +160,11 @@ static void cmd_profile(char *o, size_t n)
         if (energy_hour_known(h)) strappend(o, n, "%02d: %4.0f Вт%s\n", h, energy_hour_w(h), h == hour ? "  ←" : "");
         else                      strappend(o, n, "%02d:    —%s\n", h, h == hour ? "  ←" : "");
     }
-    strappend(o, n, "Среднее: %.0f Вт%s\n", energy_mean_w(), energy_mean_known() ? "" : " (по умолчанию)");
-    strappend(o, n, "Пустые часы считаются по среднему.\n");
+    const int kh = energy_known_hours();
+    if (kh)                       strappend(o, n, "Среднее: %.0f Вт (по %d ч из 24)\n", energy_mean_w(), kh);
+    else if (energy_mean_known()) strappend(o, n, "Среднее: %.0f Вт\n", energy_mean_w());
+    else                          strappend(o, n, "Среднее: %.0f Вт (по умолчанию)\n", energy_mean_w());
+    if (kh < 24) strappend(o, n, "Пустые часы считаются по среднему.\n");
     if (s.capacity_ah > 0) {
         char d[32];
         fmt_duration((int64_t)(s.runtime_h * 3600), d, sizeof(d));

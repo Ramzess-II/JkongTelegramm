@@ -50,10 +50,8 @@ void energy_init(void)
         nvs_close(h);
     }
     s_p.magic = PROFILE_MAGIC;
-    int known = 0;
-    for (int i = 0; i < 24; i++) known += s_p.hour_known[i];
-    ESP_LOGI(TAG, "профиль загружен: известно %d из 24 часов, среднее %.0f Вт", known,
-             s_p.mean_known ? s_p.mean_w : (float)DEFAULT_LOAD_W);
+    ESP_LOGI(TAG, "профиль загружен: известно %d из 24 часов, среднее %.0f Вт", energy_known_hours(),
+             energy_mean_w());
 }
 
 void energy_reset(void)
@@ -106,9 +104,34 @@ void energy_tick(bool on_battery, float load_w, float dt_s, int hour)
     }
 }
 
-bool  energy_hour_known(int hour) { return hour >= 0 && hour < 24 && s_p.hour_known[hour]; }
-bool  energy_mean_known(void)     { return s_p.mean_known; }
-float energy_mean_w(void)         { return s_p.mean_known ? s_p.mean_w : (float)DEFAULT_LOAD_W; }
+bool energy_hour_known(int hour) { return hour >= 0 && hour < 24 && s_p.hour_known[hour]; }
+
+int energy_known_hours(void)
+{
+    int k = 0;
+    for (int h = 0; h < 24; h++) k += s_p.hour_known[h] != 0;
+    return k;
+}
+
+bool energy_mean_known(void) { return energy_known_hours() > 0 || s_p.mean_known; }
+
+// Среднее потребление = обычное среднее по выученным часам — то же, что получится, если сложить
+// таблицу /profile и разделить. Раньше это было отдельное скользящее среднее по всем обучениям:
+// последние часы весили больше, и при тихом вечере оно уползало вниз (84 Вт при 122 Вт по таблице).
+// s_p.mean_w остаётся запасным вариантом, если ни одного часа ещё нет (учились без часов, до NTP).
+float energy_mean_w(void)
+{
+    float sum = 0;
+    int k = 0;
+    for (int h = 0; h < 24; h++) {
+        if (s_p.hour_known[h]) {
+            sum += s_p.hour_w[h];
+            k++;
+        }
+    }
+    if (k) return sum / k;
+    return s_p.mean_known ? s_p.mean_w : (float)DEFAULT_LOAD_W;
+}
 
 float energy_hour_w(int hour)
 {
